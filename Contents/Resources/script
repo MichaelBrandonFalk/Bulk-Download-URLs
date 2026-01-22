@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Usage: ./download_vtts.sh [urls_file...]
+# Drop one or more CSV/TXT/XLSX files. For each input, URLs are saved into a folder
+# named after the input file (without extension) next to that file.
+
+# Collect inputs (accept multiple files for droplet use)
+if [[ $# -gt 0 ]]; then
+  INPUTS=("$@")
+else
+  # No args: try common names next to the script
+  SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+  INPUTS=()
+  [[ -f "$SCRIPT_DIR/vtt_urls.txt" ]] && INPUTS+=("$SCRIPT_DIR/vtt_urls.txt")
+  [[ -f "$SCRIPT_DIR/vtt_urls.csv" ]] && INPUTS+=("$SCRIPT_DIR/vtt_urls.csv")
+  [[ -f "$SCRIPT_DIR/vtt_urls.xlsx" ]] && INPUTS+=("$SCRIPT_DIR/vtt_urls.xlsx")
+fi
+
+if [[ ${#INPUTS[@]} -eq 0 ]]; then
+  echo "Usage: drop one or more .csv/.txt files onto the app, or run:"
+  echo "  ./download_vtts.sh vtt_urls.csv"
+  exit 1
+fi
+
+# Track temp files for cleanup
+TMP_LISTS=()
+cleanup() { for f in "${TMP_LISTS[@]}"; do rm -f "$f" 2>/dev/null || true; done; }
+trap cleanup EXIT
+
+# Optional debug: `DEBUG=1 ./download_vtts.sh file.csv`
+if [[ "${DEBUG:-0}" == "1" ]]; then
+  echo "Using bash: ${BASH_VERSION:-unknown}"
+  echo "Input files: ${INPUTS[*]}"
+fi
+
+# Enable shell tracing in DEBUG mode
+[[ "${DEBUG:-0}" == "1" ]] && set -x
+
+# Helper: derive safe filename for a URL
+make_name() {
+  python3 - "$@" <<'PY'
+import sys, os, re
+from urllib.parse import urlparse, unquote
+idx = int(sys.argv[1]); u = sys.argv[2]
+p = urlparse(u)
+base = os.path.basename(p.path)
+base = unquote(base) or f"file_{idx}.vtt"
+if "." not in os.path.basename(base):
+    base += ".vtt"
+base = re.sub(r'[\\:*?"<>|]', "_", base).replace("/", "_")
+print(base)
+PY
+}
+
+# Python URL extractor (handles CSV, TXT, and XLSX)
+extract_urls() {
+  local input="$1"
+  python3 - "$input" <<'PY'
+import sys, io, csv, re, zipfile
+from urllib.parse import urlparse
+
+p = sys.argv[1]
+
+def clean_url(u: str) -> str:
+    u = u.strip().strip('"').strip("'")
+    if ',' in u:
+        u = u.split(',', 1)[0]
+    u = u.split()[0]
+    u = u.rstrip('")]>\' )')
+    return u
+
+deny_domains = {
+    'schemas.openxmlformats.org',
+    'www.w3.org',
+    'purl.oclc.org',
+    'schemas.microsoft.com',
+    'ns.adobe.com'
+}
+
+def is_valid(u: str) -> bool:
+    pr = urlparse(u)
+    return pr.scheme in ('http', 'https') and pr.netloc and pr.netloc.lower() not in deny_domains
+
+out = []
+seen = set()
+
+def collect_from_text(text: str):
+    # Find http/https URLs but ignore those from XML namespaces and schema docs via denylist
+    for m in re.finditer(r'https?://[^\s<>"\']+', text):
+        u = clean_url(m.group(0))
+        if is_valid(u) and u not in seen:
+            seen.add(u); out.append(u)
+
+lower = p.lower()
+try:
+    if lower.endswith('.xlsx'):
+        # Read likely text-bearing XML files from the XLSX zip and harvest URLs
+        with zipfile.ZipFile(p) as z:
+            for name in z.namelist():
+                if not name.startswith('xl/'):
+                    continue
+                if not (name.endswith('.xml') or name.endswith('.rels')):
+                    continue
+                # Skip metadata files
+                if name.startswith('docProps/') or '/theme/' in name:
+                    continue
+                try:
+                    data = z.read(name).decode('utf-8', 'ignore')
+                except Exception:
+                    continue
+                collect_from_text(data)
+    elif lower.endswith('.csv'):
+        text = io.open(p, 'r', errors='ignore', newline='').read()
+        f = io.StringIO(text)
+        reader = csv.reader(f)
+        for row in reader:
+            for field in row:
+                if 'http' in field:
+                    collect_from_text(field)
+    else:
+        # Treat as plain text (e.g., .txt or anything else)
+        text = io.open(p, 'r', errors='ignore', newline='').read()
+        collect_from_text(text)
+except Exception as e:
+    # Fail safe: print nothing; caller will see zero URLs found
+    pass
+
+print("\n".join(out))
+PY
+}
+
+# Process each input independently
+for INPUT in "${INPUTS[@]}"; do
+  # Normalize possible file:// URL passed by droplet to a POSIX path
+  if [[ "$INPUT" == file://* ]]; then
+    INPUT="$(python3 - "$INPUT" <<'PY'
+import sys, urllib.parse
+u = sys.argv[1]
+p = urllib.parse.urlparse(u)
+path = urllib.parse.unquote(p.path)
+print(path)
+PY
+)"
+  fi
+
+  if [[ ! -f "$INPUT" ]]; then
+    echo "Skipping missing file: $INPUT" >&2
+    continue
+  fi
+
+  BASE="$(basename "$INPUT")"
+  STEM="${BASE%.*}"
+  # Output folder name: default to input basename, but allow override via OUTDIR_NAME env
+  OUT_NAME="${OUTDIR_NAME:-$STEM}"
+  # Sanitize folder name: spaces -> underscores, remove unusual chars, collapse repeats
+  OUT_NAME_SAFE="$(printf '%s' "$OUT_NAME" | tr '[:space:]' '_' | sed -E 's/[^A-Za-z0-9._-]+/_/g; s/_+/_/g; s/^_+|_+$//g')"
+  OUTDIR="$(dirname "$INPUT")/$OUT_NAME_SAFE"
+  # Create output directory and confirm
+  if ! mkdir -p "$OUTDIR"; then
+    echo "[$BASE] ERROR: Could not create output folder: $OUTDIR" >&2
+    exit 1
+  fi
+  echo "[$BASE] Output folder: $OUTDIR"
+  echo "[$BASE] Folder name used: $OUT_NAME_SAFE"
+
+  TMP_URLS="$(mktemp)"; TMP_LISTS+=("$TMP_URLS")
+  extract_urls "$INPUT" > "$TMP_URLS"
+  COUNT=$(wc -l < "$TMP_URLS" | tr -d ' ')
+  echo "[$BASE] Found $COUNT URLs. Saving to: $OUTDIR"
+  if [[ "$COUNT" -eq 0 ]]; then
+    continue
+  fi
+
+  i=0
+  while IFS= read -r url || [[ -n "${url:-}" ]]; do
+    [[ -z "${url:-}" ]] && continue
+    ((i++))
+
+    fname=$(make_name "$i" "$url")
+    dest="$OUTDIR/$fname"
+    if [[ -e "$dest" ]]; then
+      stem="${fname%.*}"; ext=".${fname##*.}"
+      n=1
+      while [[ -e "$OUTDIR/${stem}_$n$ext" ]]; do ((n++)); done
+      dest="$OUTDIR/${stem}_$n$ext"
+    fi
+
+    echo "[$BASE] Downloading: $url -> $dest"
+    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 600 -o "$dest" "$url"; then
+      echo "[$BASE] Failed: $url" >&2
+    fi
+  done < "$TMP_URLS"
+
+  # Open the output folder for this input (nice for droplet UX)
+  if command -v open >/dev/null 2>&1; then
+    open "$OUTDIR" 2>/dev/null || true
+  fi
+
+done
+
+# Optional macOS notification
+if command -v osascript >/dev/null 2>&1; then
+  osascript -e 'display notification "Downloads complete" with title "VTT Bulk Downloader"'
+fi
+
+echo "All done."
